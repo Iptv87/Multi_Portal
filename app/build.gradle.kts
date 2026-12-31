@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "com.example.portalscanner"
+    namespace = "com.example.portalscannerdual"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.example.portalscanner"
+        applicationId = "com.example.portalscannerdual"
         minSdk = 24
         targetSdk = 36
         versionCode = 1
