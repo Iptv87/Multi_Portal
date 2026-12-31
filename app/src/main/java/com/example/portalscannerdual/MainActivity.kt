@@ -105,9 +105,22 @@ fun ScannerScreen() {
     var prefix by remember { mutableStateOf("00:1A:79") }
     var startHex by remember { mutableStateOf("000000") }
     var endHex by remember { mutableStateOf("0000FF") }
+    var countStr by remember { mutableStateOf("256") }
+    var countMode by remember { mutableStateOf(false) }
     var fastScan by remember { mutableStateOf(false) }
     var concurrency by remember { mutableStateOf("4") }
     var delayMs by remember { mutableStateOf("400") }
+
+    val computedEndHex: String = remember(startHex, countStr, countMode) {
+        if (!countMode) return@remember endHex
+        val start = startHex.toIntOrNull(16) ?: 0
+        val count = countStr.toIntOrNull() ?: 0
+        if (count <= 0) "000000"
+        else {
+            val rawEnd = start.toLong() + count.toLong() - 1L
+            rawEnd.coerceAtMost(0xFFFFFFL).toInt().toString(16).padStart(6, '0').uppercase()
+        }
+    }
 
     var refresh by remember { mutableStateOf(0) }
     DisposableEffect(Unit) {
@@ -152,10 +165,34 @@ fun ScannerScreen() {
             OutlinedTextField(portal1, { portal1 = it }, label = { Text("Server 1 URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(portal2, { portal2 = it }, label = { Text("Server 2 URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(prefix, { prefix = it }, label = { Text("Prefix") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedTextField(startHex, { startHex = it }, label = { Text("Start") }, singleLine = true, modifier = Modifier.weight(1f))
-                OutlinedTextField(endHex, { endHex = it }, label = { Text("End") }, singleLine = true, modifier = Modifier.weight(1f))
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Count mode (decimal number of MACs)", fontSize = 12.sp)
+                Spacer(Modifier.width(8.dp))
+                Switch(checked = countMode, onCheckedChange = { countMode = it })
             }
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(startHex, { startHex = it }, label = { Text("Start suffix (hex)") }, singleLine = true, modifier = Modifier.weight(1f))
+                if (countMode) {
+                    OutlinedTextField(countStr, { countStr = it }, label = { Text("Count (decimal)") }, singleLine = true, modifier = Modifier.weight(1f))
+                } else {
+                    OutlinedTextField(endHex, { endHex = it }, label = { Text("End suffix (hex)") }, singleLine = true, modifier = Modifier.weight(1f))
+                }
+            }
+
+            if (countMode) {
+                OutlinedTextField(
+                    computedEndHex,
+                    {},
+                    label = { Text("End suffix (auto-calculated)") },
+                    singleLine = true,
+                    readOnly = true,
+                    enabled = false,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Fast Scan", fontSize = 13.sp)
                 Spacer(Modifier.width(8.dp))
@@ -172,7 +209,20 @@ fun ScannerScreen() {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(onClick = {
                     val start = startHex.toIntOrNull(16) ?: 0
-                    val end = endHex.toIntOrNull(16) ?: 255
+                    val end = if (countMode) {
+                        val count = countStr.toIntOrNull() ?: 0
+                        if (count <= 0) {
+                            Toast.makeText(ctx, "Enter a valid count (> 0)", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
+                        (start.toLong() + count.toLong() - 1L).coerceAtMost(0xFFFFFFL).toInt()
+                    } else {
+                        endHex.toIntOrNull(16) ?: 255
+                    }
+                    if (start > end) {
+                        Toast.makeText(ctx, "Start suffix must be <= End suffix", Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
                     val conc = if (fastScan) 12 else (concurrency.toIntOrNull()?.coerceIn(1, 30) ?: 4)
                     val delay = if (fastScan) 50L else (delayMs.toLongOrNull() ?: 400L)
                     val startMac = macFromHex(prefix, start)
@@ -212,6 +262,13 @@ fun ScannerScreen() {
                         createDoc.launch("PortalScannerDual_results.txt")
                     }
                 }) { Text("Export") }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = {
+                    ScanBus.clearAll(ctx)
+                    Toast.makeText(ctx, "Cleared — new session ready", Toast.LENGTH_SHORT).show()
+                }, enabled = !ScanBus.scanning) { Text("Clear") }
             }
 
             LinearProgressIndicator(progress = { ScanBus.percent / 100f }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
