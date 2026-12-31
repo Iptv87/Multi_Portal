@@ -1,0 +1,256 @@
+package com.example.portalscanner
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+
+object ScanBus {
+    val results = mutableListOf<DualResult>()
+    var portal1: String = ""
+    var portal2: String = ""
+    var startMac: String = ""
+    var endMac: String = ""
+    var lastScannedMac: String = ""
+    var progressText: String = "Idle"
+    var percent: Int = 0
+    var scanning: Boolean = false
+    var paused: Boolean = false
+    var onUpdate: (() -> Unit)? = null
+    val cancelled = AtomicBoolean(false)
+
+    private const val CACHE_FILE = "scan_cache.json"
+
+    fun emit() { onUpdate?.invoke() }
+
+    fun reset() {
+        results.clear()
+        portal1 = ""
+        portal2 = ""
+        startMac = ""
+        endMac = ""
+        lastScannedMac = ""
+        progressText = "Idle"
+        percent = 0
+        scanning = false
+        paused = false
+        cancelled.set(false)
+    }
+
+    private fun resultToJson(r: ScanResult?): JSONObject? {
+        if (r == null) return null
+        return JSONObject().apply {
+            put("mac", r.mac)
+            put("valid", r.valid)
+            put("expires", r.expires)
+            put("info", r.info)
+            put("host", r.host)
+        }
+    }
+
+    private fun jsonToResult(o: JSONObject?): ScanResult? {
+        if (o == null) return null
+        return ScanResult(
+            o.optString("mac"),
+            o.optBoolean("valid"),
+            o.optString("expires"),
+            o.optString("info"),
+            o.optString("host")
+        )
+    }
+
+    fun saveCache(ctx: Context) {
+        try {
+            val arr = JSONArray()
+            results.forEach { d ->
+                arr.put(JSONObject().apply {
+                    put("mac", d.mac)
+                    put("r1", resultToJson(d.result1))
+                    put("r2", resultToJson(d.result2))
+                })
+            }
+            val root = JSONObject().apply {
+                put("portal1", portal1)
+                put("portal2", portal2)
+                put("startMac", startMac)
+                put("endMac", endMac)
+                put("lastScannedMac", lastScannedMac)
+                put("percent", percent)
+                put("results", arr)
+            }
+            File(ctx.filesDir, CACHE_FILE).writeText(root.toString())
+        } catch (_: Exception) {}
+    }
+
+    fun loadCache(ctx: Context) {
+        try {
+            val f = File(ctx.filesDir, CACHE_FILE)
+            if (!f.exists()) return
+            val root = JSONObject(f.readText())
+            portal1 = root.optString("portal1", "")
+            portal2 = root.optString("portal2", "")
+            startMac = root.optString("startMac", "")
+            endMac = root.optString("endMac", "")
+            lastScannedMac = root.optString("lastScannedMac", "")
+            percent = root.optInt("percent", 0)
+            val arr = root.optJSONArray("results") ?: JSONArray()
+            results.clear()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                results.add(
+                    DualResult(
+                        o.optString("mac"),
+                        jsonToResult(o.optJSONObject("r1")),
+                        jsonToResult(o.optJSONObject("r2"))
+                    )
+                )
+            }
+            if (results.isNotEmpty() || portal1.isNotEmpty()) {
+                progressText = "Loaded cached: ${results.size} results"
+            }
+        } catch (_: Exception) {}
+    }
+}
+
+class ScanService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var job: Job? = null
+    private val CHANNEL_ID = "scan_channel"
+    private val FG_ID = 1001
+    private val RESULT_ID = 1002
+
+    override fun onCreate() {
+        super.onCreate()
+        createChannel()
+        if (ScanBus.results.isEmpty()) {
+            ScanBus.loadCache(this)
+            ScanBus.emit()
+        }
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "Portal Scanner",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            ch.description = "Scan progress and results"
+            getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+        }
+    }
+
+    private fun fgNotification(text: String): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Portal Scanner")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setOngoing(true)
+            .build()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val p1 = intent?.getStringExtra("portal1") ?: return START_NOT_STICKY
+        val p2 = intent.getStringExtra("portal2") ?: ""
+        val prefix = intent.getStringExtra("prefix") ?: "00:1A:79"
+        val startHex = intent.getIntExtra("startHex", 0)
+        val endHex = intent.getIntExtra("endHex", 255)
+        val concurrency = intent.getIntExtra("concurrency", 4)
+        val delayMs = intent.getLongExtra("delayMs", 400L)
+        val startMac = intent.getStringExtra("startMac") ?: ""
+        val endMac = intent.getStringExtra("endMac") ?: ""
+
+        startForeground(FG_ID, fgNotification("Starting dual scan..."))
+
+        ScanBus.reset()
+        ScanBus.portal1 = p1
+        ScanBus.portal2 = p2
+        ScanBus.startMac = startMac
+        ScanBus.endMac = endMac
+        ScanBus.scanning = true
+        ScanBus.paused = false
+        ScanBus.emit()
+
+        val scanner = StalkerScanner()
+        job?.cancel()
+        job = scope.launch {
+            var sinceSave = 0
+            scanner.scanDualRange(
+                portal1 = p1,
+                portal2 = p2,
+                prefix = prefix,
+                startHex = startHex,
+                endHex = endHex,
+                concurrencyPerHost = concurrency,
+                delayMs = delayMs,
+                onProgress = { tested, total, pct, mac ->
+                    ScanBus.percent = pct
+                    ScanBus.lastScannedMac = mac
+                    ScanBus.progressText = "Tested $tested/$total ($pct%) | $mac"
+                    ScanBus.emit()
+                    sinceSave++
+                    if (sinceSave >= 25) {
+                        sinceSave = 0
+                        ScanBus.saveCache(this@ScanService)
+                    }
+                    val nm = getSystemService(NotificationManager::class.java)
+                    val state = if (ScanBus.paused) "Paused" else "Scanning"
+                    nm.notify(FG_ID, fgNotification("$state $pct% — found ${ScanBus.results.size}"))
+                },
+                onValidFound = { dual ->
+                    ScanBus.results.add(dual)
+                    ScanBus.saveCache(this@ScanService)
+                    ScanBus.emit()
+                    val nm = getSystemService(NotificationManager::class.java)
+                    val parts = mutableListOf<String>()
+                    dual.result1?.let { if (it.valid) parts.add("${it.host}: ${it.expires.ifEmpty { "active" }}") }
+                    dual.result2?.let { if (it.valid) parts.add("${it.host}: ${it.expires.ifEmpty { "active" }}") }
+                    nm.notify(
+                        RESULT_ID,
+                        NotificationCompat.Builder(this@ScanService, CHANNEL_ID)
+                            .setContentTitle("Valid MAC found!")
+                            .setContentText("${dual.mac} — ${parts.joinToString(" | ")}")
+                            .setSmallIcon(android.R.drawable.stat_notify_chat)
+                            .setAutoCancel(true)
+                            .build()
+                    )
+                },
+                isPaused = { ScanBus.paused },
+                isCancelled = { ScanBus.cancelled.get() }
+            )
+            ScanBus.scanning = false
+            ScanBus.paused = false
+            ScanBus.progressText = "Done — Found ${ScanBus.results.size}"
+            ScanBus.percent = 100
+            ScanBus.saveCache(this@ScanService)
+            ScanBus.emit()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        ScanBus.saveCache(this)
+        job?.cancel()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
