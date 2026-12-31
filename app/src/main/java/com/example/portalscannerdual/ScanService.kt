@@ -56,6 +56,14 @@ object ScanBus {
         cancelled.set(false)
     }
 
+    fun clearAll(ctx: Context) {
+        reset()
+        try {
+            File(ctx.filesDir, CACHE_FILE).delete()
+        } catch (_: Exception) {}
+        emit()
+    }
+
     fun recount() {
         found1 = results.count { it.result1?.valid == true }
         found2 = results.count { it.result2?.valid == true }
