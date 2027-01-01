@@ -32,7 +32,10 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
         }
-        ScanBus.loadCache(this)
+        // Only load cache if not scanning and memory is empty (avoid overwriting live data)
+        if (!ScanBus.scanning && ScanBus.results.isEmpty()) {
+            ScanBus.loadCache(this)
+        }
         setContent {
             MaterialTheme {
                 ScannerScreen()
@@ -67,6 +70,9 @@ private fun buildExportText(): String {
     sb.appendLine("Start MAC: ${ScanBus.startMac}")
     sb.appendLine("End MAC: ${ScanBus.endMac}")
     sb.appendLine("Last Scanned MAC: ${ScanBus.lastScannedMac.ifEmpty { "n/a" }}")
+    sb.appendLine("Start time: ${ScanBus.startTime.ifEmpty { "n/a" }}")
+    sb.appendLine("End time: ${ScanBus.endTime.ifEmpty { "n/a" }}")
+    sb.appendLine("Scanned MACs: ${ScanBus.scannedCount} / ${ScanBus.totalCount}")
     sb.appendLine("Host 1 found: ${h1List.size}")
     sb.appendLine("Host 2 found: ${h2List.size}")
     sb.appendLine()
@@ -286,6 +292,19 @@ fun ScannerScreen() {
                 Text("Start MAC: ${ScanBus.startMac}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                 Text("End MAC: ${ScanBus.endMac}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                 Text("Last Scanned MAC: ${ScanBus.lastScannedMac.ifEmpty { "n/a" }}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+            }
+
+            if (ScanBus.endTime.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(8.dp)) {
+                        Text("Report", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text("Start time: ${ScanBus.startTime.ifEmpty { "n/a" }}", fontSize = 11.sp)
+                        Text("End time: ${ScanBus.endTime}", fontSize = 11.sp)
+                        Text("Scanned MACs: ${ScanBus.scannedCount} / ${ScanBus.totalCount}", fontSize = 11.sp)
+                        Text("Found — Host 1: ${ScanBus.found1} | Host 2: ${ScanBus.found2}", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
             }
 
             Spacer(Modifier.height(8.dp))
