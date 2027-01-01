@@ -3,6 +3,7 @@ package com.example.portalscannerdual
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -18,6 +19,9 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 object ScanBus {
@@ -31,6 +35,10 @@ object ScanBus {
     var percent: Int = 0
     var found1: Int = 0
     var found2: Int = 0
+    var scannedCount: Int = 0
+    var totalCount: Int = 0
+    var startTime: String = ""
+    var endTime: String = ""
     var scanning: Boolean = false
     var paused: Boolean = false
     var onUpdate: (() -> Unit)? = null
@@ -51,6 +59,10 @@ object ScanBus {
         percent = 0
         found1 = 0
         found2 = 0
+        scannedCount = 0
+        totalCount = 0
+        startTime = ""
+        endTime = ""
         scanning = false
         paused = false
         cancelled.set(false)
@@ -110,6 +122,10 @@ object ScanBus {
                 put("percent", percent)
                 put("found1", found1)
                 put("found2", found2)
+                put("scannedCount", scannedCount)
+                put("totalCount", totalCount)
+                put("startTime", startTime)
+                put("endTime", endTime)
                 put("results", arr)
             }
             File(ctx.filesDir, CACHE_FILE).writeText(root.toString())
@@ -129,6 +145,10 @@ object ScanBus {
             percent = root.optInt("percent", 0)
             found1 = root.optInt("found1", 0)
             found2 = root.optInt("found2", 0)
+            scannedCount = root.optInt("scannedCount", 0)
+            totalCount = root.optInt("totalCount", 0)
+            startTime = root.optString("startTime", "")
+            endTime = root.optString("endTime", "")
             val arr = root.optJSONArray("results") ?: JSONArray()
             results.clear()
             for (i in 0 until arr.length()) {
@@ -143,7 +163,7 @@ object ScanBus {
             }
             recount()
             if (results.isNotEmpty() || portal1.isNotEmpty()) {
-                progressText = "Loaded cached: ${results.size} results"
+                progressText = "Loaded cached: ${results.size} results | Scanned ${scannedCount}"
             }
         } catch (_: Exception) {}
     }
@@ -155,11 +175,26 @@ class ScanService : Service() {
     private val CHANNEL_ID = "scan_channel"
     private val FG_ID = 1001
     private val RESULT_ID = 1002
+    private val REPORT_ID = 1003
+
+    private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+
+    private val contentIntent: PendingIntent by lazy {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        PendingIntent.getActivity(
+            this,
+            0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        if (ScanBus.results.isEmpty()) {
+        if (ScanBus.results.isEmpty() && !ScanBus.scanning) {
             ScanBus.loadCache(this)
             ScanBus.emit()
         }
@@ -183,6 +218,7 @@ class ScanService : Service() {
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setOngoing(true)
+            .setContentIntent(contentIntent)
             .build()
     }
 
@@ -204,6 +240,9 @@ class ScanService : Service() {
         ScanBus.portal2 = p2
         ScanBus.startMac = startMac
         ScanBus.endMac = endMac
+        ScanBus.totalCount = endHex - startHex + 1
+        ScanBus.startTime = dateFmt.format(Date())
+        ScanBus.endTime = ""
         ScanBus.scanning = true
         ScanBus.paused = false
         ScanBus.emit()
@@ -212,6 +251,8 @@ class ScanService : Service() {
         job?.cancel()
         job = scope.launch {
             var sinceSave = 0
+            var lastSaveMs = 0L
+
             scanner.scanDualRange(
                 portal1 = p1,
                 portal2 = p2,
@@ -222,14 +263,21 @@ class ScanService : Service() {
                 delayMs = delayMs,
                 onProgress = { tested, total, pct, mac ->
                     ScanBus.percent = pct
+                    ScanBus.scannedCount = tested
+                    ScanBus.totalCount = total
                     ScanBus.lastScannedMac = mac
                     ScanBus.progressText = "Tested $tested/$total ($pct%) | $mac"
                     ScanBus.emit()
+
+                    // Persist frequently so background kill does not lose data
                     sinceSave++
-                    if (sinceSave >= 25) {
+                    val now = System.currentTimeMillis()
+                    if (sinceSave >= 10 || now - lastSaveMs > 1000L) {
                         sinceSave = 0
+                        lastSaveMs = now
                         ScanBus.saveCache(this@ScanService)
                     }
+
                     val nm = getSystemService(NotificationManager::class.java)
                     val state = if (ScanBus.paused) "Paused" else "Scanning"
                     nm.notify(
@@ -253,23 +301,50 @@ class ScanService : Service() {
                             .setContentText("${dual.mac} — ${parts.joinToString(" | ")}")
                             .setSmallIcon(android.R.drawable.stat_notify_chat)
                             .setAutoCancel(true)
+                            .setContentIntent(contentIntent)
                             .build()
                     )
                 },
                 isPaused = { ScanBus.paused },
                 isCancelled = { ScanBus.cancelled.get() }
             )
+
+            if (ScanBus.endTime.isEmpty()) {
+                ScanBus.endTime = dateFmt.format(Date())
+            }
             ScanBus.scanning = false
             ScanBus.paused = false
             ScanBus.recount()
-            ScanBus.progressText = "Done — H1:${ScanBus.found1} H2:${ScanBus.found2}"
+            ScanBus.progressText =
+                "Done — Scanned ${ScanBus.scannedCount} | H1:${ScanBus.found1} H2:${ScanBus.found2}"
             ScanBus.percent = 100
             ScanBus.saveCache(this@ScanService)
             ScanBus.emit()
+
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(
+                REPORT_ID,
+                NotificationCompat.Builder(this@ScanService, CHANNEL_ID)
+                    .setContentTitle("Scan finished")
+                    .setContentText(
+                        "End: ${ScanBus.endTime} | Scanned: ${ScanBus.scannedCount} | " +
+                            "Found H1:${ScanBus.found1} H2:${ScanBus.found2}"
+                    )
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setAutoCancel(true)
+                    .setContentIntent(contentIntent)
+                    .build()
+            )
+
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        ScanBus.saveCache(this)
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
